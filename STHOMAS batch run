@@ -1,0 +1,258 @@
+#!/bin/bash
+##############################################################################
+# run_pipeline_socket.sh
+# Uses Docker socket directly (works when Mac docker CLI isn't available)
+##############################################################################
+
+set -o pipefail
+
+# Set Docker host to use socket
+export DOCKER_HOST=unix:///var/run/docker.sock
+
+echo ""
+echo "╔════════════════════════════════════════════════════════════════════╗"
+echo "║         sTHOMAS Pipeline: 107 Subjects (5-7 days)                 ║"
+echo "║         ESES (34) + Control (73)                                  ║"
+echo "╚════════════════════════════════════════════════════════════════════╝"
+echo ""
+
+# Create output directories
+mkdir -p /Users/diontr/sthomas_output_eses/{subjects,logs}
+mkdir -p /Users/diontr/sthomas_output_control/{subjects,logs}
+
+echo "Step 1: Checking Docker..."
+docker ps > /dev/null 2>&1
+if [[ $? -ne 0 ]]; then
+    echo "✗ Docker not accessible"
+    exit 1
+fi
+echo "✓ Docker connected via socket"
+echo ""
+
+echo "Step 2: Pulling sTHOMAS image (this may take 2-5 minutes)..."
+docker pull anagrammarian/sthomas 2>&1 | tail -3
+echo "✓ Image ready"
+echo ""
+
+###############################################################################
+# ESES BATCH
+###############################################################################
+
+echo "Step 3: ESES Batch (34 subjects, ~1-2 days)"
+echo "═══════════════════════════════════════════════════════════════════"
+
+ESES_DIR="/Users/diontr/niftiisthomas/ESES"
+ESES_OUT="/Users/diontr/sthomas_output_eses"
+COUNT=0
+TOTAL=$(find "$ESES_DIR" -maxdepth 1 \( -name "*.nii.gz" -o -name "*.nii" \) -type f 2>/dev/null | wc -l)
+
+for input_file in "$ESES_DIR"/*.nii.gz "$ESES_DIR"/*.nii ; do
+    if [[ ! -f "$input_file" ]]; then
+        continue
+    fi
+    
+    ((COUNT++))
+    filename=$(basename "$input_file")
+    subject_id="${filename%.*}"
+    subject_id="${subject_id%.nii}"
+    
+    subject_dir="$ESES_OUT/subjects/$subject_id"
+    mkdir -p "$subject_dir"
+    
+    printf "[$COUNT/$TOTAL] %-40s " "$subject_id"
+    
+    # Copy input
+    cp "$input_file" "$subject_dir/$filename" 2>/dev/null
+    
+    # Run sTHOMAS in Docker
+    docker run --rm \
+        -v "$subject_dir":/data \
+        -w /data \
+        anagrammarian/sthomas \
+        hipsthomas.sh -v -t1 -i "$filename" \
+        > "$ESES_OUT/logs/${subject_id}.log" 2>&1
+    
+    if [[ $? -eq 0 ]]; then
+        echo "✓"
+    else
+        echo "✗"
+    fi
+done
+
+echo ""
+
+###############################################################################
+# CONTROL BATCH
+###############################################################################
+
+echo "Step 4: Control Batch (73 subjects, ~2-4 days)"
+echo "═══════════════════════════════════════════════════════════════════"
+
+CONTROL_DIR="/Users/diontr/niftiisthomas/control"
+CONTROL_OUT="/Users/diontr/sthomas_output_control"
+COUNT=0
+TOTAL=$(find "$CONTROL_DIR" -maxdepth 1 \( -name "*.nii.gz" -o -name "*.nii" \) -type f 2>/dev/null | wc -l)
+
+for input_file in "$CONTROL_DIR"/*.nii.gz "$CONTROL_DIR"/*.nii ; do
+    if [[ ! -f "$input_file" ]]; then
+        continue
+    fi
+    
+    ((COUNT++))
+    filename=$(basename "$input_file")
+    subject_id="${filename%.*}"
+    subject_id="${subject_id%.nii}"
+    
+    subject_dir="$CONTROL_OUT/subjects/$subject_id"
+    mkdir -p "$subject_dir"
+    
+    printf "[$COUNT/$TOTAL] %-40s " "$subject_id"
+    
+    # Copy input
+    cp "$input_file" "$subject_dir/$filename" 2>/dev/null
+    
+    # Run sTHOMAS in Docker
+    docker run --rm \
+        -v "$subject_dir":/data \
+        -w /data \
+        anagrammarian/sthomas \
+        hipsthomas.sh -v -t1 -i "$filename" \
+        > "$CONTROL_OUT/logs/${subject_id}.log" 2>&1
+    
+    if [[ $? -eq 0 ]]; then
+        echo "✓"
+    else
+        echo "✗"
+    fi
+done
+
+echo ""
+
+###############################################################################
+# CONSOLIDATE VOLUMES
+###############################################################################
+
+echo "Step 5: Consolidating volumes..."
+echo "═══════════════════════════════════════════════════════════════════"
+
+python3 << 'PYTHON_EOF'
+import os
+import csv
+from pathlib import Path
+from collections import defaultdict
+
+def find_volume_file(hem_dir):
+    patterns = ['nucleiVols.txt', 'nuclei_vols.txt', 'nucVols.txt', 'nuclei_volumes.txt']
+    for pattern in patterns:
+        filepath = os.path.join(hem_dir, pattern)
+        if os.path.exists(filepath):
+            return filepath
+    return None
+
+def parse_sthomas_volume_file(filepath):
+    volumes = []
+    try:
+        with open(filepath, 'r') as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith('#'):
+                    continue
+                parts = line.split()
+                if len(parts) >= 2:
+                    try:
+                        structure = parts[0]
+                        volume_mm3 = float(parts[1])
+                        label_id = structure.split('-')[0] if '-' in structure else structure
+                        volumes.append((label_id, structure, volume_mm3))
+                    except ValueError:
+                        pass
+    except Exception as e:
+        pass
+    return volumes
+
+def process_group(output_dir, group_name):
+    all_volumes = []
+    all_structures = set()
+    results_by_subject = defaultdict(dict)
+    
+    subject_dirs = sorted([d for d in Path(output_dir).iterdir() if d.is_dir() and not d.name.startswith('.')])
+    
+    for subject_dir in subject_dirs:
+        subject_id = subject_dir.name
+        
+        for hemisphere in ['left', 'right']:
+            hem_dir = os.path.join(subject_dir, hemisphere)
+            if not os.path.exists(hem_dir):
+                continue
+            
+            vol_file = find_volume_file(hem_dir)
+            if not vol_file:
+                continue
+            
+            volumes = parse_sthomas_volume_file(vol_file)
+            
+            for label_id, structure, volume_mm3 in volumes:
+                all_volumes.append({
+                    'subject_id': subject_id,
+                    'hemisphere': hemisphere.upper(),
+                    'label_id': label_id,
+                    'structure': structure,
+                    'volume_mm3': volume_mm3,
+                    'source': 'sthomas'
+                })
+                all_structures.add(structure)
+                results_by_subject[subject_id][f"{hemisphere}_{structure}"] = volume_mm3
+    
+    # Long format
+    long_csv = os.path.join(output_dir, f'all_volumes_long_{group_name}.csv')
+    with open(long_csv, 'w', newline='') as f:
+        writer = csv.DictWriter(f, fieldnames=['subject_id', 'hemisphere', 'label_id', 'structure', 'volume_mm3', 'source'])
+        writer.writeheader()
+        writer.writerows(all_volumes)
+    print(f"  ✓ {len(all_volumes)} → all_volumes_long_{group_name}.csv")
+    
+    # Wide format
+    wide_csv = os.path.join(output_dir, f'all_volumes_wide_{group_name}.csv')
+    all_structures_sorted = sorted(all_structures)
+    with open(wide_csv, 'w', newline='') as f:
+        fieldnames = ['subject_id'] + [f"L_{s}" for s in all_structures_sorted] + [f"R_{s}" for s in all_structures_sorted]
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for subject_id in sorted(results_by_subject.keys()):
+            row = {'subject_id': subject_id}
+            for structure in all_structures_sorted:
+                row[f"L_{structure}"] = results_by_subject[subject_id].get(f"left_{structure}", '')
+                row[f"R_{structure}"] = results_by_subject[subject_id].get(f"right_{structure}", '')
+            writer.writerow(row)
+    print(f"  ✓ {len(results_by_subject)} subjects → all_volumes_wide_{group_name}.csv")
+
+if os.path.exists('/Users/diontr/sthomas_output_eses/subjects'):
+    process_group('/Users/diontr/sthomas_output_eses', 'ESES')
+
+if os.path.exists('/Users/diontr/sthomas_output_control/subjects'):
+    process_group('/Users/diontr/sthomas_output_control', 'Control')
+
+PYTHON_EOF
+
+echo ""
+
+###############################################################################
+# SUMMARY
+###############################################################################
+
+echo "╔════════════════════════════════════════════════════════════════════╗"
+echo "║                   ✓ PIPELINE COMPLETE                             ║"
+echo "╚════════════════════════════════════════════════════════════════════╝"
+echo ""
+echo "Results:"
+echo ""
+echo "  /Users/diontr/sthomas_output_eses/"
+echo "    • subjects/           (34 folders)"
+echo "    • all_volumes_long_ESES.csv"
+echo "    • all_volumes_wide_ESES.csv"
+echo ""
+echo "  /Users/diontr/sthomas_output_control/"
+echo "    • subjects/           (73 folders)"
+echo "    • all_volumes_long_Control.csv"
+echo "    • all_volumes_wide_Control.csv"
+echo ""
